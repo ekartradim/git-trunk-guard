@@ -14,6 +14,14 @@ there: run your check on a commit, get a marker for that exact commit, and only 
 
 You need Node 22 or newer and git 2.38 or newer. There are no npm dependencies.
 
+Clone it and put the command on your `PATH` (here `~/.local/bin`, use any directory that is on it):
+
+```sh
+git clone https://github.com/ekartradim/git-trunk-guard ~/.local/share/git-trunk-guard
+mkdir -p ~/.local/bin
+ln -s ~/.local/share/git-trunk-guard/bin/git-trunk-guard.mjs ~/.local/bin/git-trunk-guard
+```
+
 In the repo you want to guard, commit a config file named `.git-trunk-guard.json`:
 
 ```json
@@ -23,16 +31,12 @@ In the repo you want to guard, commit a config file named `.git-trunk-guard.json
 `check` is the command that has to pass. `trunk` is the branch to guard, `main` when left out. Then:
 
 ```sh
-npx github:ekartradim/git-trunk-guard install
+git-trunk-guard install
 ```
 
 This copies the guard into the repo's `.git` directory and installs two git hooks. Hooks are not
 cloned, so run `install` once in every clone. All worktrees of a clone share it. Run it again after
-you change `trunk` or want a newer version.
-
-Below, `git-trunk-guard` stands for `npx github:ekartradim/git-trunk-guard`. In an npm project you
-can also add it with `npm install --save-dev github:ekartradim/git-trunk-guard` and then type
-`npx git-trunk-guard`.
+you change `trunk` or update the tool.
 
 ## Usage in 60 seconds
 
