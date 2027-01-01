@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { join } from "node:path";
 import { test } from "node:test";
 import { unguardedHooks } from "../src/install.mjs";
-import { GIT_ENV, SKIP_ENV, addRemote, cli, git, makeRepo, run, write } from "./helpers.mjs";
+import { CLI, GIT_ENV, SKIP_ENV, addRemote, cli, git, makeRepo, run, write } from "./helpers.mjs";
 
 const HUSKY_RUNNER = `#!/usr/bin/env sh
 s=$(dirname "$(dirname "$0")")/$(basename "$0")
@@ -401,7 +401,8 @@ test("status: a hook for another trunk than the config names is not active until
   cli(root, "install");
   write(root, ".git-trunk-guard.json", JSON.stringify({ trunk: "trunk", check: "true" }));
   assert.match(cli(root, "status").stderr, /for another trunk/);
-  assert.equal(cli(root, "install").status, 0);
+  assert.match(cli(root, "install").stderr, /is not the installed one/);
+  assert.equal(run(root, process.execPath, [CLI, "install", "--accept-config"]).status, 0);
   assert.equal(cli(root, "status").status, 0);
 });
 

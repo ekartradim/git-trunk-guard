@@ -34,9 +34,13 @@ In the repo you want to guard, commit a config file named `.git-trunk-guard.json
 git-trunk-guard install
 ```
 
-This copies the guard into the repo's `.git` directory and installs two git hooks. Hooks are not
-cloned, so run `install` once in every clone. All worktrees of a clone share it. Run it again after
-you change `trunk` or update the tool.
+This copies the guard and the config into the repo's `.git` directory and installs two git hooks.
+Hooks are not cloned, so run `install` once in every clone. All worktrees of a clone share it. Run it
+again after you update the tool.
+
+The installed `check` and `trunk` stay in force when the config file changes, so a branch cannot
+pick an easier check for itself. Run `git-trunk-guard install --accept-config` to take a changed
+config over. That is a decision for a person. Markers from the old check stop counting then.
 
 ## Usage in 60 seconds
 
@@ -44,7 +48,7 @@ Here the check is `node --test`. A commit straight on `main` does not happen:
 
 ```console
 $ git commit -am "quick fix on main"
-git-trunk-guard: moving main to ddf8e30f3ee3 is refused: no marker for this commit. Commit on a branch, run "git-trunk-guard mark" there, then merge the marked branch into main. To let this one through anyway, a person can set GIT_TRUNK_GUARD_SKIP=1 (logged to skips.tsv).
+git-trunk-guard: moving main to ddf8e30f3ee3 is refused: no marker for this commit from the installed check. Commit on a branch, run "git-trunk-guard mark" there, then merge the marked branch into main. To let this one through anyway, a person can set GIT_TRUNK_GUARD_SKIP=1 (logged to skips.tsv).
 fatal: in 'prepared' phase, update aborted by the reference-transaction hook
 ```
 
@@ -79,7 +83,8 @@ For an agent, one line in its instructions is enough: "Before you merge into mai
 | Command | What it does |
 | --- | --- |
 | `git-trunk-guard install` | Installs the hooks. Safe to run again. |
-| `git-trunk-guard mark` | Runs the check on `HEAD` and writes the marker when it passes. Exits with the check's own code when it fails. |
+| `git-trunk-guard install --accept-config` | The same, and replaces the installed `trunk` and `check` with those in the config file. |
+| `git-trunk-guard mark` | Runs the installed check on `HEAD` and writes the marker when it passes. Exits with the check's own code when it fails. |
 | `git-trunk-guard status` | Says whether git really runs the guard here. Exits 1 when it does not. |
 
 ## How it works
@@ -88,7 +93,8 @@ For an agent, one line in its instructions is enough: "Before you merge into mai
 command and the time. It lives in the git directory, so it is never committed and every worktree
 sees it. It counts for one commit only: amend, rebase or add a commit, and you mark again. `mark`
 refuses a tree with uncommitted or untracked files, and a check that changes files, because then it
-did not pass on the commit. A failed run also removes an older marker of the same commit.
+did not pass on the commit. If `git status` fails, `mark` stops. A failed run also removes an older
+marker of the same commit. A marker counts only while the check it names is the installed one.
 
 **The `reference-transaction` hook** runs before git moves a local branch. It refuses to move the
 trunk to an unmarked commit by `commit`, `merge` (fast-forward included), `rebase`, `reset`,
@@ -97,9 +103,13 @@ trunk to an unmarked commit by `commit`, `merge` (fast-forward included), `rebas
 **The `pre-push` hook** applies the same rule to a push whose target is the remote's trunk, from
 whatever local branch.
 
+Both compare branch names without regard to case, because on a case-insensitive disk, the macOS
+default, `MAIN` and `main` are one branch. On Linux this means a separate branch named `Main` is
+guarded too.
+
 The trunk may move to a commit when one of these holds:
 
-- The commit has a marker.
+- The commit has a marker from the installed check.
 - It is a clean merge of a marked branch into the trunk. The guard computes the merge again and
   compares the result, so a change slipped into the merge commit, or a conflict resolved in it, is
   refused. Resolve conflicts on the branch, then mark it.
@@ -133,15 +143,20 @@ directory that `git rev-parse --git-path hooks` prints, and the `.git/git-trunk-
 ## Limits
 
 - **It is a local guard, not a security boundary.** Whoever controls the machine can delete the
-  hooks or write a marker file by hand. It stops a forgotten or skipped check, not someone set on
+  hooks, write a marker file by hand or run `install --accept-config`. It stops a forgotten or skipped check, not someone set on
   getting around it. Pair it with branch protection and required checks on the server.
 - **`git branch -m`, `-M` and `-C` onto the trunk get past the local hook**, because git runs no
   hook for a branch rename or copy. The push is still refused.
 - Git can skip any `pre-push` hook with its no-verify flag. The local trunk is still guarded then.
 - The remote's trunk is read from the local `refs/remotes/<remote>/<trunk>`. Someone who moves that
   ref by hand can make any commit look published.
-- The check is only as good as your command, and a branch can change the command in the config. The
-  change shows in the diff.
+- **A branch can still change what the check runs.** The command itself is fixed at install, but
+  `npm test` reads `package.json` and the tests from the commit it judges. Review changes to those
+  files, or point `check` at a script outside the repo.
+- The first `install` in a clone trusts the config file it finds. Run it yourself, on a commit you
+  trust.
+- `mark` does not see ignored files, or changes you hid from git with `--assume-unchanged` or
+  `--skip-worktree`. Any of them can affect the result of the check.
 - After a refused commit or merge the prepared files stay in your working tree. Switch to a branch
   to keep them, or drop them with `git merge --abort` or `git restore`.
 - With Husky, each linked worktree looks for hooks in its own `.husky/_`, so there the local hook is

@@ -2,7 +2,7 @@
  * Puts the guard where git runs it, and tells whether git really does.
  *
  * `install` writes into `<git common dir>/git-trunk-guard/` a copy of guard.mjs and one runner script
- * per hook, then the same script as the hook itself when that hook is free or already ours. A hook
+ * per hook and the config, then the same script as the hook itself when that hook is free or already ours. A hook
  * someone else wrote is never overwritten: install prints the one line to add and exits non-zero.
  *
  * Husky v9 points core.hooksPath at `.husky/_` and regenerates `pre-push` there on every npm install,
@@ -13,8 +13,8 @@
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOOKS, PREPARED_STATE, STATE_DIR_NAME, git, stateDirOf } from "./guard.mjs";
-import { readRepo } from "./config.mjs";
+import { HOOKS, INSTALLED_CONFIG, PREPARED_STATE, STATE_DIR_NAME, git, installedConfig, stateDirOf } from "./guard.mjs";
+import { ACCEPT_CONFIG_FLAG, readRepo } from "./config.mjs";
 
 const GUARD_SOURCE = fileURLToPath(new URL("./guard.mjs", import.meta.url));
 const GUARD_COPY = "guard.mjs";
@@ -44,7 +44,7 @@ function shimFor(hook, trunk) {
   return `#!/bin/sh
 ${SHIM_MARKER}, written by "git-trunk-guard install". Edits here are lost on the next install.
 ${onlyPrepared}updates=$(cat)
-printf '%s\\n' "$updates" | awk '$3 == "refs/heads/${trunk}" { found = 1 } END { exit !found }' || exit 0
+printf '%s\\n' "$updates" | awk 'tolower($3) == "refs/heads/${trunk.toLowerCase()}" { found = 1 } END { exit !found }' || exit 0
 guard="$(git rev-parse --git-common-dir)/${STATE_DIR_NAME}/${GUARD_COPY}"
 if [ -r "$guard" ] && command -v node >/dev/null 2>&1; then
   printf '%s\\n' "$updates" | node "$guard" ${hook} '${trunk}' "$@"
@@ -122,7 +122,7 @@ export function unguardedHooks(cwd) {
         hook,
         reason: `needs review: ${script} names the guard, but git may never reach it or may drop its refusal. ${hookFile} must be executable and carry this line ${WHERE_RUNNER_GOES}:\n${runnerLineFor(hook, underHusky)}`,
       });
-    } else if (!guardIsCurrent || readOrEmpty(join(stateDir, runnerName(hook))) !== shim || (isOurs && hookText !== shim)) {
+    } else if (!guardIsCurrent || !installedConfig(stateDir) || readOrEmpty(join(stateDir, runnerName(hook))) !== shim || (isOurs && hookText !== shim)) {
       problems.push({ hook, reason: "installed by another version or for another trunk; run git-trunk-guard install" });
     }
   }
@@ -130,9 +130,15 @@ export function unguardedHooks(cwd) {
 }
 
 // Returns the exit code: 0 when both hooks were installed or already reach the guard.
-export function install(cwd) {
-  const { toplevel, trunk } = readRepo(cwd);
+// Trunk and check are recorded at the first install; after that the config in the working tree
+// replaces them only with `acceptConfig`, so a branch cannot loosen the check by installing again.
+export function install(cwd, { acceptConfig = false } = {}) {
+  const { toplevel, trunk, check } = readRepo(cwd);
   const stateDir = stateDirOf(toplevel);
+  const installed = installedConfig(stateDir);
+  if (installed && !acceptConfig && (installed.trunk !== trunk || installed.check !== check)) {
+    throw new Error(`the config here (trunk ${trunk}, check ${JSON.stringify(check)}) is not the installed one (trunk ${installed.trunk}, check ${JSON.stringify(installed.check)}). Nothing changed. If a person wants the new one, run git-trunk-guard install ${ACCEPT_CONFIG_FLAG}`);
+  }
   const { hooksDir, huskyScripts } = hookLayout(toplevel);
   let prepareScript = "";
   try {
@@ -152,6 +158,7 @@ export function install(cwd) {
   mkdirSync(hooksDir, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
   copyFileSync(GUARD_SOURCE, join(stateDir, GUARD_COPY));
+  writeFileSync(join(stateDir, INSTALLED_CONFIG), JSON.stringify({ trunk, check }, null, 2) + "\n");
   const writeScript = (file, text) => {
     writeFileSync(file, text);
     chmodSync(file, 0o755);

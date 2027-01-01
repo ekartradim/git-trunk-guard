@@ -3,14 +3,30 @@ import { join } from "node:path";
 import { git } from "./guard.mjs";
 
 export const CONFIG_FILE = ".git-trunk-guard.json";
+// How a person says that a changed config may replace the installed one.
+export const ACCEPT_CONFIG_FLAG = "--accept-config";
 const DEFAULT_TRUNK = "main";
 // The trunk name is written into the hook's shell and awk code, so it must be a plain branch name.
 const PLAIN_BRANCH_NAME = /^[A-Za-z0-9._][A-Za-z0-9._/-]*$/;
 
-// The checkout around `cwd` and what its config asks for. Throws a message that names the fix.
-export function readRepo(cwd) {
+export function toplevelOf(cwd) {
   const toplevel = git(["rev-parse", "--show-toplevel"], cwd);
   if (!toplevel) throw new Error("not inside a git work tree");
+  return toplevel;
+}
+
+// The check the working tree's config asks for, null when there is no usable config.
+export function configCheck(cwd) {
+  try {
+    return readRepo(cwd).check;
+  } catch {
+    return null;
+  }
+}
+
+// The checkout around `cwd` and what its config asks for. Throws a message that names the fix.
+export function readRepo(cwd) {
+  const toplevel = toplevelOf(cwd);
   const file = join(toplevel, CONFIG_FILE);
   if (!existsSync(file)) throw new Error(`no ${CONFIG_FILE} in ${toplevel}; create it, for example {"trunk": "main", "check": "npm test"}`);
   let config;

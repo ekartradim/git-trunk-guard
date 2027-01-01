@@ -13,7 +13,8 @@
  *   - a remote's trunk already has it: a pull, a fast-forward to the remote, a reset to published
  *     history. A remote trunk moved in the same transaction counts at its new value, because
  *     `git fetch origin main:main` updates both refs together.
- *   - it has a marker, written by `git-trunk-guard mark` after the check command passed on it.
+ *   - it has a marker, written by `git-trunk-guard mark` after the check command passed on it. The
+ *     marker must name the check that is installed now.
  *   - it is a clean merge of a marked second parent into a first parent that is on trunk already or
  *     is itself acceptable. Clean: its tree is exactly what `git merge-tree` gives for its parents.
  *
@@ -23,7 +24,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,6 +34,9 @@ export const STATE_DIR_NAME = "git-trunk-guard";
 // reports after the fact.
 export const PREPARED_STATE = "prepared";
 const MARKERS_DIR = "markers";
+// The trunk and the check as they were when a person installed them. The config file in the working
+// tree belongs to the commit under test, which must not choose its own check.
+export const INSTALLED_CONFIG = "config.json";
 const SKIP_VARIABLE = "GIT_TRUNK_GUARD_SKIP";
 const SKIP_LOG = "skips.tsv";
 const SKIP_LOG_COLUMNS = ["ts", "hook", "ref", "sha", "cwd"];
@@ -63,6 +67,20 @@ export function stateDirOf(cwd) {
 
 export const markerPath = (stateDir, sha) => join(stateDir, MARKERS_DIR, `${sha}.ok`);
 
+// The config `install` recorded, or null when there is none to rely on.
+export function installedConfig(stateDir) {
+  try {
+    const { trunk, check } = JSON.parse(readFileSync(join(stateDir, INSTALLED_CONFIG), "utf8"));
+    return trunk && check ? { trunk, check } : null;
+  } catch {
+    return null;
+  }
+}
+
+// On a case-insensitive filesystem (the macOS default) `refs/heads/MAIN` is the same file as
+// `refs/heads/main`. core.ignorecase could be wrong or changed, so case never counts, anywhere.
+const isTrunkRef = (ref, trunk) => ref.toLowerCase() === `refs/heads/${trunk}`.toLowerCase();
+
 const isAncestor = (sha, tip, cwd) => git(["merge-base", sha, tip], cwd) === sha;
 
 // `pendingTips` are the remote trunks this same transaction moves: while it is prepared, the remote
@@ -77,16 +95,26 @@ function isPublished(trunk, sha, cwd, pendingTips) {
   return git(["for-each-ref", "--contains", sha, "--format=%(refname)", ...remoteTrunks], cwd) !== "";
 }
 
+function isMarked({ stateDir, check }, sha) {
+  try {
+    const marker = JSON.parse(readFileSync(markerPath(stateDir, sha), "utf8"));
+    return marker.sha === sha && marker.check === check;
+  } catch {
+    return false;
+  }
+}
+
 // `currentTrunk` is the SHA trunk holds before this update, "" when there is none or when it vouches
 // for nothing (a push).
-function mayBecomeTrunk({ trunk, stateDir, cwd, pendingTips, currentTrunk }, sha) {
+function mayBecomeTrunk(context, sha) {
+  const { trunk, cwd, pendingTips, currentTrunk } = context;
   let commit = sha;
   // A marked head merged with --no-ff makes a commit the checks never saw. It qualifies through its
   // parents, so a stack of such merges is followed down its first parents.
   while (true) {
-    if (existsSync(markerPath(stateDir, commit)) || isPublished(trunk, commit, cwd, pendingTips)) return true;
+    if (isMarked(context, commit) || isPublished(trunk, commit, cwd, pendingTips)) return true;
     const [firstParent, secondParent, ...moreParents] = git(["rev-parse", `${commit}^@`], cwd).split("\n").filter(Boolean);
-    if (!secondParent || moreParents.length > 0 || !existsSync(markerPath(stateDir, secondParent))) return false;
+    if (!secondParent || moreParents.length > 0 || !isMarked(context, secondParent)) return false;
     // A change slipped into the merge commit, or a conflict resolved in it, gives another tree.
     // merge-tree exits non-zero on a conflict, so `git` returns "".
     const cleanMergeTree = git(["merge-tree", "--write-tree", firstParent, secondParent], cwd);
@@ -114,7 +142,7 @@ function refusalFor(context, hook, fields) {
   const isPush = hook === "pre-push";
   const action = isPush ? `pushing ${short} to ${trunk}` : `moving ${trunk} to ${short}`;
   const fix = isPush ? `Run "git-trunk-guard mark" on it, then push again.` : `Commit on a branch, run "git-trunk-guard mark" there, then merge the marked branch into ${trunk}.`;
-  return `${action} is refused: no marker for this commit. ${fix} To let this one through anyway, a person can set ${SKIP_VARIABLE}=1 (logged to ${SKIP_LOG}).`;
+  return `${action} is refused: no marker for this commit from the installed check. ${fix} To let this one through anyway, a person can set ${SKIP_VARIABLE}=1 (logged to ${SKIP_LOG}).`;
 }
 
 function recordSkip({ stateDir, cwd }, hook, ref, sha) {
@@ -126,7 +154,6 @@ function recordSkip({ stateDir, cwd }, hook, ref, sha) {
 
 async function guard(hook, trunk, hookArgs) {
   if (hook === "reference-transaction" && hookArgs[0] !== PREPARED_STATE) return;
-  const trunkRef = `refs/heads/${trunk}`;
   const refuse = (reason) => {
     process.stderr.write(`git-trunk-guard: ${reason}\n`);
     process.exitCode = 1;
@@ -134,19 +161,22 @@ async function guard(hook, trunk, hookArgs) {
   let input = "";
   for await (const chunk of process.stdin.setEncoding("utf8")) input += chunk;
   const lines = input.split("\n").filter(Boolean).map((line) => line.split(" "));
-  const trunkUpdates = lines.filter((fields) => fields[REF_FIELD] === trunkRef);
+  const trunkUpdates = lines.filter((fields) => isTrunkRef(fields[REF_FIELD] ?? "", trunk));
   if (trunkUpdates.length === 0) return;
   try {
     const cwd = process.cwd();
     // `refs/remotes/<remote>/<trunk>`; pre-push lines name the remote's refs, never these.
     const isRemoteTrunk = (ref) => ref.startsWith(REMOTES_PREFIX) && ref.slice(REMOTES_PREFIX.length).split("/").slice(1).join("/") === trunk;
     const pendingTips = lines.filter((fields) => isRemoteTrunk(fields[REF_FIELD]) && !ZERO_SHA.test(fields[SHA_FIELD])).map((fields) => fields[SHA_FIELD]);
-    const context = { trunk, stateDir: stateDirOf(cwd), cwd, pendingTips };
+    const stateDir = stateDirOf(cwd);
+    const check = installedConfig(stateDir)?.check;
+    if (!check) throw new Error("no installed check; run git-trunk-guard install");
+    const context = { trunk, check, stateDir, cwd, pendingTips };
     for (const fields of trunkUpdates) {
       const refusal = refusalFor(context, hook, fields);
       if (!refusal) continue;
       if (process.env[SKIP_VARIABLE] !== "1") return refuse(refusal);
-      recordSkip(context, hook, hook === "pre-push" ? `${hookArgs[0]}:${trunkRef}` : trunkRef, fields[SHA_FIELD]);
+      recordSkip(context, hook, hook === "pre-push" ? `${hookArgs[0]}:${fields[REF_FIELD]}` : fields[REF_FIELD], fields[SHA_FIELD]);
     }
   } catch (error) {
     refuse(`${String(error?.message ?? error).replace(/\s+/g, " ")}; ${trunk} stays put (the guard fails closed for ${trunk})`);

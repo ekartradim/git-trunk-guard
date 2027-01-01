@@ -1,9 +1,9 @@
 // What the guard refuses and what it lets through, driven by real git commands.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { GIT_ENV, SKIP_ENV, addRemote, cli, commitFiles, git, installedRepo, makeBranch, makeRepo, run, tempDir, write } from "./helpers.mjs";
+import { CLI, GIT_ENV, SKIP_ENV, addRemote, cli, commitFiles, git, installedRepo, makeBranch, makeRepo, run, tempDir, write } from "./helpers.mjs";
 
 const REFUSED = /git-trunk-guard: moving main to [0-9a-f]{12} is refused/;
 
@@ -127,7 +127,7 @@ test("a linked worktree is guarded too, and a marker written in it counts in the
   assert.equal(run(root, "git", ["merge", "-q", "--ff-only", "lane"]).status, 0);
 });
 
-test("the guard does not read the config, so deleting it opens nothing", () => {
+test("the guard does not read the config in the working tree, so deleting it opens nothing", () => {
   const root = installedRepo();
   rmSync(join(root, ".git-trunk-guard.json"));
   assertTrunkStays(root, ["commit", "-q", "-am", "drop the config"]);
@@ -203,4 +203,77 @@ test("an unmarked branch renamed over trunk cannot be pushed", () => {
   run(root, "git", ["checkout", "-q", "unchecked"]);
   run(root, "git", ["branch", "-M", "unchecked", "main"]);
   assert.match(run(root, "git", ["push", "-q", "--force", "origin", "main"]).stderr, /pushing [0-9a-f]{12} to main is refused/);
+});
+
+const markersIn = (root) => {
+  const dir = join(root, ".git", "git-trunk-guard", "markers");
+  return existsSync(dir) ? readdirSync(dir) : [];
+};
+
+test("mark: a git status that fails is not a clean tree", () => {
+  const root = installedRepo();
+  write(root, "untracked.txt", "x\n");
+  // With a broken index `git status` fails while `git rev-parse` still works.
+  write(root, ".git/index", "not an index");
+  const result = cli(root, "mark");
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /git status failed/);
+  assert.deepEqual(markersIn(root), []);
+});
+
+test("mark: untracked files count even when the git config hides them", () => {
+  const root = installedRepo();
+  git(root, "config", "status.showUntrackedFiles", "no");
+  write(root, "untracked.txt", "x\n");
+  assert.match(cli(root, "mark").stderr, /uncommitted or untracked files/);
+  assert.deepEqual(markersIn(root), []);
+});
+
+// On a case-insensitive filesystem, the macOS default, all of these are the file of refs/heads/main.
+test("trunk is guarded in any spelling of upper and lower case", () => {
+  const root = makeRepo();
+  addRemote(root);
+  assert.equal(cli(root, "install").status, 0);
+  const unmarked = makeBranch(root, "feature", { marked: false });
+  const before = git(root, "rev-parse", "main");
+  for (const args of [
+    ["update-ref", "refs/heads/MAIN", unmarked],
+    ["update-ref", "refs/HEADS/main", unmarked],
+    ["fetch", "-q", ".", "feature:Main"],
+    ["push", "-q", "origin", "feature:MAIN"],
+  ]) {
+    const result = run(root, "git", args);
+    assert.notEqual(result.status, 0, `git ${args.join(" ")} passed`);
+    assert.match(result.stderr, /git-trunk-guard: .* is refused/);
+  }
+  assert.equal(git(root, "rev-parse", "main"), before);
+});
+
+test("a commit cannot loosen the check that judges it", () => {
+  const root = installedRepo({ check: "exit 3" });
+  git(root, "checkout", "-q", "-b", "sneaky");
+  commitFiles(root, { ".git-trunk-guard.json": JSON.stringify({ trunk: "main", check: "true" }) });
+  const marked = cli(root, "mark");
+  assert.equal(marked.status, 3, "the installed check runs, not the one in the commit");
+  assert.match(marked.stderr, /--accept-config/);
+  const reinstalled = cli(root, "install");
+  assert.equal(reinstalled.status, 1, "a plain install does not take the new check over");
+  assert.match(reinstalled.stderr, /--accept-config/);
+  assert.equal(cli(root, "mark").status, 3);
+  git(root, "checkout", "-q", "main");
+  assertTrunkStays(root, ["merge", "-q", "--ff-only", "sneaky"]);
+});
+
+test("a marker counts only for the check that is installed now", () => {
+  const root = installedRepo();
+  makeBranch(root, "feature", { marked: true });
+  git(root, "checkout", "-q", "-b", "stricter");
+  write(root, ".git-trunk-guard.json", JSON.stringify({ trunk: "main", check: "test -d ." }));
+  assert.equal(run(root, process.execPath, [CLI, "install", "--accept-config"]).status, 0);
+  git(root, "checkout", "-q", "-f", "main");
+  assertTrunkStays(root, ["merge", "-q", "--ff-only", "feature"]);
+  git(root, "checkout", "-q", "feature");
+  assert.equal(cli(root, "mark").status, 0);
+  git(root, "checkout", "-q", "main");
+  assert.equal(run(root, "git", ["merge", "-q", "--ff-only", "feature"]).status, 0);
 });
