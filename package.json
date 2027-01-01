@@ -1,0 +1,14 @@
+{
+  "name": "git-trunk-guard",
+  "version": "0.1.0",
+  "description": "Git itself refuses to move main to a commit that has no gate marker, whoever runs git.",
+  "type": "module",
+  "bin": { "git-trunk-guard": "bin/git-trunk-guard.mjs" },
+  "files": ["bin", "src"],
+  "scripts": { "test": "node --test tests/*.test.mjs" },
+  "engines": { "node": ">=22" },
+  "repository": { "type": "git", "url": "git+https://github.com/ekartradim/git-trunk-guard.git" },
+  "keywords": ["git", "git-hooks", "merge-gate", "guardrails", "coding-agents"],
+  "author": "Radim Ekart",
+  "license": "MIT"
+}
