@@ -37,14 +37,19 @@ const readOrEmpty = (file) => (existsSync(file) ? readFileSync(file, "utf8") : "
 // git skips a hook without the execute bit, with only a hint nobody reads.
 const isExecutable = (file) => existsSync(file) && (statSync(file).mode & 0o111) !== 0;
 
-// The script git runs. Most ref updates are not trunk, so they leave before Node starts. It can
-// still refuse trunk, and only trunk, when the guard itself cannot run.
+// The script git runs. Most ref updates are plainly not trunk, so they leave before Node starts. What
+// awk cannot judge goes on to the guard: a line of another shape, and a ref with non-ASCII bytes,
+// which a filesystem may fold into trunk. When the guard itself cannot run, all of these are refused.
 function shimFor(hook, trunk) {
+  // From the right for a push: its first field, the source the user typed, may hold spaces.
+  const [refField, isOddLine] = hook === "pre-push" ? ["$(NF - 1)", "NF < 4"] : ["$3", "NF != 3"];
   const onlyPrepared = hook === "reference-transaction" ? `[ "$1" = ${PREPARED_STATE} ] || exit 0\n` : "";
   return `#!/bin/sh
 ${SHIM_MARKER}, written by "git-trunk-guard install". Edits here are lost on the next install.
 ${onlyPrepared}updates=$(cat)
-printf '%s\\n' "$updates" | awk 'tolower($3) == "refs/heads/${trunk.toLowerCase()}" { found = 1 } END { exit !found }' || exit 0
+printf '%s\\n' "$updates" | LC_ALL=C awk 'NF == 0 { next } ${isOddLine} { found = 1; next } tolower(${refField}) == "refs/heads/${trunk.toLowerCase()}" || ${refField} ~ /[^ -~]/ { found = 1 } END { exit !found }'
+# 1 is awk's "none of these". Any other failure is no answer, so the guard decides.
+[ $? -ne 1 ] || exit 0
 guard="$(git rev-parse --git-common-dir)/${STATE_DIR_NAME}/${GUARD_COPY}"
 if [ -r "$guard" ] && command -v node >/dev/null 2>&1; then
   printf '%s\\n' "$updates" | node "$guard" ${hook} '${trunk}' "$@"
@@ -131,7 +136,8 @@ export function unguardedHooks(cwd) {
 
 // Returns the exit code: 0 when both hooks were installed or already reach the guard.
 // Trunk and check are recorded at the first install; after that the config in the working tree
-// replaces them only with `acceptConfig`, so a branch cannot loosen the check by installing again.
+// replaces them only with `acceptConfig`, so a branch cannot loosen the check by installing again. The
+// same holds when the record is lost but other parts of an install are still here.
 export function install(cwd, { acceptConfig = false } = {}) {
   const { toplevel, trunk, check } = readRepo(cwd);
   const stateDir = stateDirOf(toplevel);
@@ -140,6 +146,10 @@ export function install(cwd, { acceptConfig = false } = {}) {
     throw new Error(`the config here (trunk ${trunk}, check ${JSON.stringify(check)}) is not the installed one (trunk ${installed.trunk}, check ${JSON.stringify(installed.check)}). Nothing changed. If a person wants the new one, run git-trunk-guard install ${ACCEPT_CONFIG_FLAG}`);
   }
   const { hooksDir, huskyScripts } = hookLayout(toplevel);
+  const wasInstalled = existsSync(stateDir) || HOOKS.some((hook) => readOrEmpty(join(hooksDir, hook)).includes(SHIM_MARKER));
+  if (!installed && wasInstalled && !acceptConfig) {
+    throw new Error(`the guard was installed here before, but its record of the trunk and the check is missing or unreadable. Nothing changed. The config here would be recorded: trunk ${trunk}, check ${JSON.stringify(check)}. If a person wants that, run git-trunk-guard install ${ACCEPT_CONFIG_FLAG}`);
+  }
   let prepareScript = "";
   try {
     prepareScript = JSON.parse(readOrEmpty(join(toplevel, "package.json")) || "{}").scripts?.prepare ?? "";
@@ -157,8 +167,8 @@ export function install(cwd, { acceptConfig = false } = {}) {
   }
   mkdirSync(hooksDir, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
-  copyFileSync(GUARD_SOURCE, join(stateDir, GUARD_COPY));
   writeFileSync(join(stateDir, INSTALLED_CONFIG), JSON.stringify({ trunk, check }, null, 2) + "\n");
+  copyFileSync(GUARD_SOURCE, join(stateDir, GUARD_COPY));
   const writeScript = (file, text) => {
     writeFileSync(file, text);
     chmodSync(file, 0o755);

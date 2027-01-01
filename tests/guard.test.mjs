@@ -1,5 +1,6 @@
 // What the guard refuses and what it lets through, driven by real git commands.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -276,4 +277,62 @@ test("a marker counts only for the check that is installed now", () => {
   assert.equal(cli(root, "mark").status, 0);
   git(root, "checkout", "-q", "main");
   assert.equal(run(root, "git", ["merge", "-q", "--ff-only", "feature"]).status, 0);
+});
+
+// A pre-push line starts with what the user typed as the source, and that may hold spaces.
+test("push: a source with spaces in it does not hide the target", () => {
+  const root = makeRepo();
+  addRemote(root);
+  assert.equal(cli(root, "install").status, 0);
+  git(root, "checkout", "-q", "-b", "feature");
+  const anHourAgo = `${Math.floor(Date.now() / 1000) - 3600} +0000`;
+  commitFiles(root, { "feature.txt": "x\n" }, { ...GIT_ENV, GIT_COMMITTER_DATE: anHourAgo });
+  const unmarked = git(root, "rev-parse", "feature");
+  git(root, "checkout", "-q", "main");
+  const source = "HEAD@{1 minute ago}";
+  assert.equal(git(root, "rev-parse", source), unmarked);
+  const refused = run(root, "git", ["push", "-q", "origin", `${source}:main`]);
+  assert.notEqual(refused.status, 0, "the push passed");
+  assert.match(refused.stderr, new RegExp(`pushing ${unmarked.slice(0, 12)} to main is refused`));
+  const elsewhere = run(root, "git", ["push", "-q", "origin", `${source}:refs/heads/other`]);
+  assert.equal(elsewhere.status, 0, elsewhere.stderr);
+});
+
+test("hook input with an unexpected number of fields is refused", () => {
+  const root = installedRepo();
+  const sha = git(root, "rev-parse", "main");
+  for (const [hook, args, input] of [
+    ["pre-push", ["origin", "url"], `${sha} refs/heads/other ${sha}\n`],
+    ["reference-transaction", ["prepared"], `${sha} ${sha} refs/heads/other extra\n`],
+  ]) {
+    const result = spawnSync(join(root, ".git", "hooks", hook), args, { cwd: root, env: GIT_ENV, input, encoding: "utf8" });
+    assert.equal(result.status, 1, hook);
+    assert.match(result.stderr, /unexpected input from git/);
+    assert.equal(spawnSync(join(root, ".git", "hooks", hook), args, { cwd: root, env: GIT_ENV, input: "" }).status, 0, `${hook} without updates`);
+  }
+});
+
+// Filesystems that fold case do it beyond ASCII, and HFS+ also ignores zero-width characters.
+test("trunk is guarded under names a filesystem may fold into it, other non-ASCII names are free", () => {
+  const root = installedRepo({ trunk: "master" });
+  git(root, "checkout", "-q", "-b", "feature");
+  commitFiles(root, { "feature.txt": "x\n" });
+  for (const ref of ["refs/heads/ma\u017Fter", "refs/head\u017F/master", "refs/heads/MA\u017FTER", "refs/heads/mas\u200Cter"]) {
+    const result = run(root, "git", ["update-ref", ref, "feature"]);
+    assert.notEqual(result.status, 0, `${JSON.stringify(ref)} passed`);
+    assert.match(result.stderr, /moving master to [0-9a-f]{12} is refused/);
+  }
+  for (const name of ["gr\u00F6\u00DFe", "gro\u0308\u00DFe-2", "\u6771\u4EAC"]) {
+    const result = run(root, "git", ["branch", name, "feature"]);
+    assert.equal(result.status, 0, result.stderr);
+  }
+});
+
+test("an awk that fails does not open trunk", () => {
+  const root = installedRepo();
+  const bin = tempDir("trunk-guard-bin-");
+  write(bin, "awk", "#!/bin/sh\nexit 2\n", 0o755);
+  const env = { ...GIT_ENV, PATH: `${bin}:${GIT_ENV.PATH}` };
+  assertTrunkStays(root, ["commit", "-q", "--allow-empty", "-m", "direct"], env);
+  assert.equal(run(root, "git", ["branch", "free"], env).status, 0);
 });

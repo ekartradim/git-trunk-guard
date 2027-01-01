@@ -41,6 +41,7 @@ again after you update the tool.
 The installed `check` and `trunk` stay in force when the config file changes, so a branch cannot
 pick an easier check for itself. Run `git-trunk-guard install --accept-config` to take a changed
 config over. That is a decision for a person. Markers from the old check stop counting then.
+`install` asks for the same flag when it finds an earlier install whose recorded config is lost.
 
 ## Usage in 60 seconds
 
@@ -104,8 +105,9 @@ trunk to an unmarked commit by `commit`, `merge` (fast-forward included), `rebas
 whatever local branch.
 
 Both compare branch names without regard to case, because on a case-insensitive disk, the macOS
-default, `MAIN` and `main` are one branch. On Linux this means a separate branch named `Main` is
-guarded too.
+default, `MAIN` and `main` are one branch. Letters that such a disk may treat as plain ones, for
+example `ſ` for `s`, count as equal too. On Linux this means a separate branch named `Main` is
+guarded as well.
 
 The trunk may move to a commit when one of these holds:
 
@@ -117,8 +119,9 @@ The trunk may move to a commit when one of these holds:
 
 Deleting the trunk is allowed, but it can only come back at a commit that passes the same rule.
 Other branches and tags are never touched. If the guard itself cannot run, for example because
-`node` is not on the `PATH` of a graphical git client, it refuses trunk moves and lets everything
-else through.
+`node` is not on the `PATH` of a graphical git client, it refuses trunk moves. It then also refuses
+branch names with non-ASCII letters, which it cannot compare without Node, and lets everything else
+through.
 
 **Other hooks.** `install` never overwrites a hook it did not write. It prints the line to add and
 where, and `status` then checks that the line can really be reached, for example that it does not

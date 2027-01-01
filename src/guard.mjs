@@ -44,10 +44,10 @@ const GIT_TIMEOUT_MS = 5000;
 const ZERO_SHA = /^0+$/;
 const REMOTES_PREFIX = "refs/remotes/";
 const SHORT_SHA_LENGTH = 12;
-// Both hooks put the SHA second and the ref that matters third on each stdin line:
-// reference-transaction `<old> <new> <ref>`, pre-push `<local ref> <local sha> <remote ref> <remote sha>`.
-const SHA_FIELD = 1;
-const REF_FIELD = 2;
+const TRANSACTION_FIELDS = 3;
+const PUSH_FIELDS = 4;
+// Characters some filesystems leave out when they compare names, such as the zero-width joiner.
+const IGNORABLE = /\p{Default_Ignorable_Code_Point}/gu;
 
 // Returns "" on any git failure. Every caller here reads "" as "not proven", which refuses.
 export function git(args, cwd) {
@@ -77,9 +77,21 @@ export function installedConfig(stateDir) {
   }
 }
 
+// One line of hook input as the ref to update and its new SHA. A pre-push line starts with the source
+// as the user typed it, which may hold spaces (`HEAD@{1 minute ago}`), so it is read from the right.
+function parseUpdate(hook, line) {
+  const fields = line.split(" ");
+  if (hook === "pre-push" && fields.length >= PUSH_FIELDS) return { sha: fields.at(-3), ref: fields.at(-2) };
+  if (hook === "reference-transaction" && fields.length === TRANSACTION_FIELDS) return { sha: fields[1], ref: fields[2] };
+  throw new Error(`unexpected input from git: ${JSON.stringify(line)}`);
+}
+
 // On a case-insensitive filesystem (the macOS default) `refs/heads/MAIN` is the same file as
-// `refs/heads/main`. core.ignorecase could be wrong or changed, so case never counts, anywhere.
-const isTrunkRef = (ref, trunk) => ref.toLowerCase() === `refs/heads/${trunk}`.toLowerCase();
+// `refs/heads/main`, and so are names with letters that fold to ASCII, such as U+017F for "s".
+// core.ignorecase could be wrong or changed, so these names count as equal everywhere. Upper case
+// first: JavaScript has no case folding, and only toUpperCase expands a sharp s to "SS".
+const foldRef = (ref) => ref.replace(IGNORABLE, "").normalize("NFKC").toUpperCase().toLowerCase();
+const isTrunkRef = (ref, trunk) => foldRef(ref) === foldRef(`refs/heads/${trunk}`);
 
 const isAncestor = (sha, tip, cwd) => git(["merge-base", sha, tip], cwd) === sha;
 
@@ -127,15 +139,14 @@ function mayBecomeTrunk(context, sha) {
 }
 
 // Why this update of trunk must not happen, or null when it may.
-function refusalFor(context, hook, fields) {
+function refusalFor(context, hook, { sha, ref }) {
   const { trunk, cwd } = context;
-  const sha = fields[SHA_FIELD];
   // A delete publishes no code. `pack-refs` (and so `gc --auto`) also deletes the loose copy of
   // every ref this way after writing it to packed-refs.
   if (ZERO_SHA.test(sha)) return null;
   // The old value on stdin cannot tell a new trunk from a no-op: git sends zeros for a forced
   // `update-ref` and for `pack-refs` too. So the value the ref holds now decides.
-  const currentTrunk = hook === "reference-transaction" ? git(["rev-parse", "--verify", "--quiet", fields[REF_FIELD]], cwd) : "";
+  const currentTrunk = hook === "reference-transaction" ? git(["rev-parse", "--verify", "--quiet", ref], cwd) : "";
   if (currentTrunk && currentTrunk === sha) return null;
   if (mayBecomeTrunk({ ...context, currentTrunk }, sha)) return null;
   const short = sha.slice(0, SHORT_SHA_LENGTH);
@@ -160,23 +171,23 @@ async function guard(hook, trunk, hookArgs) {
   };
   let input = "";
   for await (const chunk of process.stdin.setEncoding("utf8")) input += chunk;
-  const lines = input.split("\n").filter(Boolean).map((line) => line.split(" "));
-  const trunkUpdates = lines.filter((fields) => isTrunkRef(fields[REF_FIELD] ?? "", trunk));
-  if (trunkUpdates.length === 0) return;
   try {
+    const updates = input.split("\n").filter(Boolean).map((line) => parseUpdate(hook, line));
+    const trunkUpdates = updates.filter(({ ref }) => isTrunkRef(ref, trunk));
+    if (trunkUpdates.length === 0) return;
     const cwd = process.cwd();
     // `refs/remotes/<remote>/<trunk>`; pre-push lines name the remote's refs, never these.
     const isRemoteTrunk = (ref) => ref.startsWith(REMOTES_PREFIX) && ref.slice(REMOTES_PREFIX.length).split("/").slice(1).join("/") === trunk;
-    const pendingTips = lines.filter((fields) => isRemoteTrunk(fields[REF_FIELD]) && !ZERO_SHA.test(fields[SHA_FIELD])).map((fields) => fields[SHA_FIELD]);
+    const pendingTips = updates.filter(({ ref, sha }) => isRemoteTrunk(ref) && !ZERO_SHA.test(sha)).map(({ sha }) => sha);
     const stateDir = stateDirOf(cwd);
     const check = installedConfig(stateDir)?.check;
     if (!check) throw new Error("no installed check; run git-trunk-guard install");
     const context = { trunk, check, stateDir, cwd, pendingTips };
-    for (const fields of trunkUpdates) {
-      const refusal = refusalFor(context, hook, fields);
+    for (const update of trunkUpdates) {
+      const refusal = refusalFor(context, hook, update);
       if (!refusal) continue;
       if (process.env[SKIP_VARIABLE] !== "1") return refuse(refusal);
-      recordSkip(context, hook, hook === "pre-push" ? `${hookArgs[0]}:${fields[REF_FIELD]}` : fields[REF_FIELD], fields[SHA_FIELD]);
+      recordSkip(context, hook, hook === "pre-push" ? `${hookArgs[0]}:${update.ref}` : update.ref, update.sha);
     }
   } catch (error) {
     refuse(`${String(error?.message ?? error).replace(/\s+/g, " ")}; ${trunk} stays put (the guard fails closed for ${trunk})`);

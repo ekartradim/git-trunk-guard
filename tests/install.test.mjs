@@ -420,3 +420,23 @@ test("a config that cannot be read as written is refused with what to fix", () =
   }
   assert.equal(existsSync(join(root, ".git", "hooks", "pre-push")), false);
 });
+
+test("an installed guard whose recorded config is lost takes a config over only when a person says so", () => {
+  const stateFile = (root, ...path) => join(root, ".git", "git-trunk-guard", ...path);
+  for (const [name, lose] of [
+    ["deleted", (root) => rmSync(stateFile(root, "config.json"))],
+    ["unreadable", (root) => writeFileSync(stateFile(root, "config.json"), "{")],
+    ["whole state directory deleted", (root) => rmSync(stateFile(root), { recursive: true })],
+  ]) {
+    const root = makeRepo();
+    assert.equal(cli(root, "install").status, 0);
+    lose(root);
+    write(root, ".git-trunk-guard.json", JSON.stringify({ trunk: "other", check: "exit 0" }));
+    const install = cli(root, "install");
+    assert.equal(install.status, 1, `${name}: installed`);
+    assert.match(install.stderr, /trunk other, check "exit 0".*--accept-config/s, name);
+    assert.notEqual(commitOnMain(root).status, 0, `${name}: trunk is no longer guarded`);
+    assert.equal(run(root, process.execPath, [CLI, "install", "--accept-config"]).status, 0);
+    assert.equal(JSON.parse(readFileSync(stateFile(root, "config.json"), "utf8")).trunk, "other");
+  }
+});
